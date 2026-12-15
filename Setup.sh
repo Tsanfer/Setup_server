@@ -5,8 +5,8 @@ github_repo="github.com"               # 默认 github 仓库域名
 github_release="github.com" # 默认 github release 域名
 github_raw="raw.githubusercontent.com" # 默认 github raw 域名
 
-script_list=("app_update_init" "swap_set" "vps_reviews" "term_config"  "app_install" "app_remove" "docker_init" "docker_install" "docker_update" "docker_remove" "change_timezone" "apt_clean" "sys_reboot")                                                                           # 脚本列表
-script_list_info=("APT 软件更新、默认软件安装" "设置 swap 内存" "服务器测试" "配置终端" "自选软件安装" "自选软件卸载" "安装，更新 Docker" "从 Docker compose 部署 docker 容器" "更新 docker 镜像和容器" "删除 docker 镜像和容器" "调整时区" "清理 APT 空间" "重启系统")                  # 脚本列表说明
+script_list=("app_update_init" "swap_set" "vps_reviews" "term_config"  "app_install" "app_remove" "docker_init" "docker_install" "docker_update" "docker_remove" "change_timezone" "apt_clean" "sys_reboot" "sys_reinstall")                                                                           # 脚本列表
+script_list_info=("APT 软件更新、默认软件安装" "设置 swap 内存" "服务器测试" "配置终端" "自选软件安装" "自选软件卸载" "安装，更新 Docker" "从 Docker compose 部署 docker 容器" "更新 docker 镜像和容器" "删除 docker 镜像和容器" "调整时区" "清理 APT 空间" "重启系统" "重装系统或取消重装")                  # 脚本列表说明
 docker_list=("code-server" "nginx" "pure-ftpd" "web_object_detection" "zfile" "subconverter" "sub-web" "mdserver-web" "qinglong" "webdav-client" "watchtower" "jsxm")                                                                                 # 可安装容器列表
 docker_list_info=("在线 Web IDE" "Web 服务器" "FTP 服务器" "在线 web 目标识别" "在线云盘" "订阅转换后端" "订阅转换前端" "一款简单Linux面板服务" "定时任务管理面板" "Webdav 客户端，同步映射到宿主文件系统" "自动化更新 Docker 镜像和容器" "Web 在线 xm 音乐播放器") # 可安装容器列表说明
 app_list=("mw" "bt" "1pctl" "kubesphere")                                                                                                                                                                                                             # 自选软件列表
@@ -209,36 +209,78 @@ function swap_set() {
   echo
   echo "---------- 设置 swap 内存 ----------"
   echo
-  free -h # 显示当前 swap 使用情况
-
+  free -h
   while true; do
     read -rp "配置 swap 功能 (Y:覆盖/n:关闭/q:跳过): " input
     case $input in
     [yY])
-      if swapoff -a; then                             # 关闭所有 swap 内存
-        awk '/swap/ {print $1}' /etc/fstab | xargs rm # 删除原有 swap 文件
-        sed -i '/swap/d' /etc/fstab                   # 删除原有 swap 在 /etc/fstab 中的配置信息
-        read -rp "设置 swap 大小 (单位 MB): " swap_size
-        dd if=/dev/zero of=/var/swap bs=1M count="$swap_size" # 生成新的 swap 文件（原单位：Byte），大小 = bs*count
-        chmod 600 /var/swap                                   # 更改 swap 文件权限，防止任意修改
-        mkswap /var/swap                                      # 使用新的 swap 文件
-        read -rp "设置内存剩余小于百分之多少时，才启用 swap (单位 %): " swap_enable_threshold
-        sed -i "s/^vm.swappiness.*/vm.swappiness=$swap_enable_threshold/g" /etc/sysctl.conf # 替换旧有的阈值
-        sysctl -p                                                                           # 重新读取 swap 配置
-        swapon /var/swap                                                                    # 打开 swap
-        echo "/var/swap swap swap defaults 0 0" >>/etc/fstab                                # 每次开机自动运行 swap
-        break
-      else
-        echo "释放 swap 内存失败，请尝试预留更多物理内存后重试"
+      read -rp "设置 swap 大小 (单位 MB): " swap_size
+      read -rp "设置 vm.swappiness (0-200，越高越积极使用 swap，默认 80): " swappiness
+      swappiness=${swappiness:-80}
+      if [[ ! $swap_size =~ ^[1-9][0-9]*$ || ! $swappiness =~ ^[0-9]+$ ]] ||
+        (( 10#$swappiness > 200 )); then
+        echo "请输入正整数大小和 0-200 的 swappiness。"
+        continue
       fi
+      swappiness=$((10#$swappiness))
+      # 清理旧版占用率监控，避免它再次覆盖固定的 swappiness。
+      if command -v systemctl >/dev/null 2>&1; then
+        systemctl disable --now setup-server-swap.timer 2>/dev/null || true
+      fi
+      rm -f /etc/systemd/system/setup-server-swap.timer \
+        /etc/systemd/system/setup-server-swap.service \
+        /usr/local/sbin/setup-server-swap-monitor \
+        /etc/setup-server/swap-threshold /etc/setup-server/original-swappiness
+      if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload
+      fi
+      if awk '$1 == "/var/swap" { found = 1 } END { exit !found }' /proc/swaps; then
+        if ! swapoff /var/swap; then
+          echo "释放 /var/swap 失败，请预留更多物理内存后重试。" >&2
+          return 1
+        fi
+      fi
+      if ! { dd if=/dev/zero of=/var/swap bs=1M count="$swap_size" status=none &&
+        chmod 600 /var/swap && mkswap /var/swap; }; then
+        echo "创建 swap 文件失败。" >&2
+        return 1
+      fi
+      if ! swapon /var/swap; then
+        echo "启用 swap 文件失败。" >&2
+        return 1
+      fi
+      sed -i '\|^[[:space:]]*/var/swap[[:space:]]|d' /etc/fstab
+      printf '%s\n' '/var/swap none swap sw 0 0' >> /etc/fstab
+      if [[ -f /etc/sysctl.conf ]]; then
+        sed -i '/^[[:space:]]*vm[.]swappiness[[:space:]]*=/d' /etc/sysctl.conf
+      fi
+      printf 'vm.swappiness=%s\n' "$swappiness" > /etc/sysctl.d/99-setup-server-swap.conf
+      if ! sysctl -w "vm.swappiness=$swappiness"; then
+        echo "设置 vm.swappiness 失败。" >&2
+        return 1
+      fi
+      echo "swap 已启用，vm.swappiness=$swappiness。"
+      break
       ;;
 
     [nN])
-      if swapoff -a; then                             # 关闭所有 swap 内存
-        awk '/swap/ {print $1}' /etc/fstab | xargs rm # 删除原有 swap 文件
-        sed -i '/swap/d' /etc/fstab                   # 删除原有 swap 在 /etc/fstab 中的配置信息
-      else
-        echo "释放 swap 内存失败，请尝试预留更多物理内存后重试"
+      if command -v systemctl >/dev/null 2>&1; then
+        systemctl disable --now setup-server-swap.timer 2>/dev/null || true
+      fi
+      if awk '$1 == "/var/swap" { found = 1 } END { exit !found }' /proc/swaps; then
+        if ! swapoff /var/swap; then
+          echo "释放 /var/swap 失败，请预留更多物理内存后重试。" >&2
+          return 1
+        fi
+      fi
+      rm -f /var/swap /etc/setup-server/swap-threshold \
+        /etc/setup-server/original-swappiness /etc/sysctl.d/99-setup-server-swap.conf \
+        /usr/local/sbin/setup-server-swap-monitor \
+        /etc/systemd/system/setup-server-swap.service \
+        /etc/systemd/system/setup-server-swap.timer
+      sed -i '\|^[[:space:]]*/var/swap[[:space:]]|d' /etc/fstab
+      if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload
       fi
       break
       ;;
@@ -866,6 +908,145 @@ function apt_clean() {
     *) echo "错误选项：$REPLY" ;;
     esac
   done
+}
+
+# 重装系统
+function sys_reinstall() {
+  local -a os_names=(
+    "Debian" "Ubuntu" "Alpine" "Kali" "Anolis" "Rocky Linux"
+    "Oracle Linux" "AlmaLinux" "OpenCloudOS" "CentOS Stream" "Fedora"
+    "openEuler" "openSUSE" "NixOS" "Arch Linux" "Gentoo" "安同 OS"
+    "飞牛 fnOS" "FygoOS" "Red Hat Enterprise Linux" "Windows (ISO)"
+    "自定义镜像 DD" "netboot.xyz" "Talos Linux"
+  )
+  local -a os_targets=(
+    debian ubuntu alpine kali anolis rocky oracle almalinux opencloudos centos
+    fedora openeuler opensuse nixos arch gentoo aosc fnos fygoos redhat windows
+    dd netboot.xyz talos
+  )
+  local -a reinstall_args=()
+  local choice target_os version="" confirmation image_url image_name language i
+  local reinstall_dir="$HOME/.cache/setup-server"
+  local reinstall_script="$reinstall_dir/reinstall.sh" download_file download_url status
+  echo
+  echo "---------- 重装系统 ----------"
+  for i in "${!os_names[@]}"; do
+    printf "%2d. %s\n" "$((i + 1))" "${os_names[$i]}"
+  done
+  echo "r. 取消已安排的重装（重启前）"
+  read -r -p "选择操作 (q:返回): " choice
+
+  case $choice in
+  [rR]) target_os="reset" ;;
+  [qQ]) return 0 ;;
+  *)
+    if [[ $choice =~ ^[0-9]+$ ]] && (( 10#$choice >= 1 && 10#$choice <= ${#os_targets[@]} )); then
+      target_os="${os_targets[10#$choice - 1]}"
+    else
+      echo "错误选项：$choice"
+      return 1
+    fi
+    ;;
+  esac
+
+  if (( EUID != 0 )); then
+    echo "请使用 root 用户运行此脚本。" >&2
+    return 1
+  fi
+
+  if [[ $target_os != reset ]]; then
+    reinstall_args=("$target_os")
+    case $target_os in
+    windows)
+      read -r -p "输入 Windows 映像名称（例如 Windows 11 Pro）: " image_name
+      if [[ -z $image_name ]]; then
+        echo "Windows 映像名称不能为空。" >&2
+        return 1
+      fi
+      reinstall_args+=(--image-name "$image_name")
+      read -r -p "输入 ISO 链接（留空由上游自动查找）: " image_url
+      if [[ -n $image_url ]]; then
+        reinstall_args+=(--iso "$image_url")
+      else
+        read -r -p "输入 ISO 语言代码（例如 zh-cn，留空使用上游默认值）: " language
+        [[ -z $language ]] || reinstall_args+=(--lang "$language")
+      fi
+      ;;
+    redhat|dd)
+      if [[ $target_os == redhat ]]; then
+        read -r -p "输入 Red Hat qcow2 镜像链接: " image_url
+      else
+        read -r -p "输入可直接下载的系统镜像链接: " image_url
+      fi
+      if [[ ! $image_url =~ ^https?://.+$ ]]; then
+        echo "请输入 http/https 镜像链接。" >&2
+        return 1
+      fi
+      reinstall_args+=(--img "$image_url")
+      ;;
+    arch|gentoo|aosc|netboot.xyz|talos) ;;
+    *)
+      read -r -p "输入目标系统版本（留空由上游选择最新版）: " version
+      if [[ -n $version && ! $version =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]; then
+        echo "版本号格式无效。" >&2
+        return 1
+      fi
+      [[ -z $version ]] || reinstall_args+=("$version")
+      ;;
+    esac
+    echo "警告：重装将清空当前系统整块硬盘上的所有数据，包括其他分区。"
+    echo "请先备份数据，并确认有服务器控制台或救援方式。"
+    read -r -p "输入 REINSTALL 确认重装: " confirmation
+    if [[ $confirmation != REINSTALL ]]; then
+      echo "已取消重装。"
+      return 0
+    fi
+  fi
+
+  if [[ $github_raw == raw.githubusercontent.com ]]; then
+    download_url="https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh"
+  else
+    download_url="https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.sh"
+  fi
+
+  if [[ $target_os != reset || ! -s $reinstall_script ]]; then
+    mkdir -p "$reinstall_dir" || return 1
+    download_file=$(mktemp "$reinstall_dir/reinstall.sh.XXXXXX") || return 1
+    if command -v curl >/dev/null 2>&1; then
+      if ! curl -fL --retry 2 -o "$download_file" "$download_url"; then
+        echo "下载重装脚本失败。" >&2
+        rm -f "$download_file"
+        return 1
+      fi
+    elif command -v wget >/dev/null 2>&1; then
+      if ! wget -O "$download_file" "$download_url"; then
+        echo "下载重装脚本失败。" >&2
+        rm -f "$download_file"
+        return 1
+      fi
+    else
+      echo "请先安装 curl 或 wget。" >&2
+      rm -f "$download_file"
+      return 1
+    fi
+    if [[ ! -s $download_file ]] || ! bash -n "$download_file"; then
+      echo "下载的重装脚本无效。" >&2
+      rm -f "$download_file"
+      return 1
+    fi
+    mv -f "$download_file" "$reinstall_script" || return 1
+  fi
+
+  if [[ $target_os == reset ]]; then
+    bash "$reinstall_script" reset
+  else
+    bash "$reinstall_script" "${reinstall_args[@]}"
+  fi
+  status=$?
+  if (( status == 0 )) && [[ $target_os != reset ]]; then
+    echo "若需取消，请在重启前运行：bash $reinstall_script reset"
+  fi
+  return "$status"
 }
 
 # 重启系统

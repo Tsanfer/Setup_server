@@ -28,7 +28,7 @@
   |[bottom](https://github.com/ClementTsang/bottom)|图形化系统监控|`btm`|
   |[fastfetch](https://github.com/fastfetch-cli/fastfetch)|系统信息工具|`fastfetch`|
   
-- 配置 swap 内存
+- 配置 swap 内存和 `vm.swappiness`
 
 - 服务器测试
   - [VPS融合怪服务器测试脚本](https://github.com/oneclickvirt/ecs)
@@ -64,6 +64,8 @@
   |[jsxm](https://github.com/a1k0n/jsxm)|Web 在线 xm 音乐播放器|`8081`|
   
 - 清理 APT 空间
+
+- 重装系统（调用 [bin456789/reinstall](https://github.com/bin456789/reinstall)，会清空硬盘）
 
 ## 一键脚本
 
